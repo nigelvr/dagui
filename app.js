@@ -1,866 +1,835 @@
-const canvas = document.getElementById('canvas');
-const ctx = canvas.getContext('2d');
-const selectionInfo = document.getElementById('selectionInfo');
-const popupOverlay = document.getElementById('popupOverlay');
-const nodePopup = document.getElementById('nodePopup');
-const popupTitle = document.getElementById('popupTitle');
-const testField = document.getElementById('testField');
-const dataField = document.getElementById('dataField');
-const cancelBtn = document.getElementById('cancelBtn');
-const submitBtn = document.getElementById('submitBtn');
+// Enhanced Node class with ports and interaction
+class Node {
+  constructor(id, type, x, y, data = {}) {
+    this.id = id;
+    this.type = type;
+    this.x = x;
+    this.y = y;
+    this.data = data;
+    this.selected = false;
+    this.element = this.createElement();
+    this.setupEvents();
+  }
 
-let nodes = [];
-let connections = [];
-let draggingNode = null;
-let isDraggingFromSidebar = false;
-let isDraggingConnection = false;
-let startPort = null;
-let currentLine = null;
-let selectedNodes = new Set();
-let selectedConnections = new Set();
-let selectedConnection = null; // Keep for backward compatibility
+  createElement() {
+    const div = document.createElement("div");
+    div.classList.add("node");
+    div.setAttribute("data-id", this.id);
+    div.innerText = this.type;
+    div.style.left = `${this.x + 200}px`;
+    div.style.top = `${this.y}px`;
 
-// Selection box variables
-let isSelecting = false;
-let selectionStart = { x: 0, y: 0 };
-let selectionEnd = { x: 0, y: 0 };
-let selectionBox = null;
+    // Add ports
+    const inputPort = document.createElement("div");
+    inputPort.className = "port port-input";
+    inputPort.dataset.nodeId = this.id;
+    inputPort.dataset.portType = "input";
+    div.appendChild(inputPort);
 
-// Popup variables
-let currentEditingNode = null;
-let nodeData = {}; // Store node data for session
+    const outputPort = document.createElement("div");
+    outputPort.className = "port port-output";
+    outputPort.dataset.nodeId = this.id;
+    outputPort.dataset.portType = "output";
+    div.appendChild(outputPort);
 
-// Only the specified node types
-const nodeTypes = ['DataSet', 'DataLoader', 'Linear', 'Conv2d', 'Dropout', 'ReLU', 'Sigmoid'];
+    return div;
+  }
 
+  updatePosition(x, y) {
+    this.x = x;
+    this.y = y;
+    this.element.style.left = `${x + 200}px`;
+    this.element.style.top = `${y}px`;
+  }
 
-// Add event listeners for popup buttons
-cancelBtn.addEventListener('click', hideNodePopup);
-submitBtn.addEventListener('click', saveNodeData);
+  setSelected(selected) {
+    this.selected = selected;
+    this.element.classList.toggle("selected", selected);
+  }
 
-// Also close popup when clicking on overlay
-popupOverlay.addEventListener('click', hideNodePopup);
+  setupEvents() {
+    // Click selection
+    this.element.addEventListener("click", (e) => {
+      if (!e.target.classList.contains("port")) {
+        e.stopPropagation();
+        editor.handleNodeClick(this, e);
+      }
+    });
 
-// Close popup with Escape key
-document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && nodePopup.style.display === 'block') {
-        hideNodePopup();
-    }
-});
+    // Double-click configuration
+    this.element.addEventListener("dblclick", (e) => {
+      if (!e.target.classList.contains("port")) {
+        e.stopPropagation();
+        editor.showNodeConfig(this);
+      }
+    });
 
-// Show node configuration popup
-function showNodePopup(node) {
-    currentEditingNode = node;
-    popupTitle.textContent = `${node.type} Configuration`;
-    testField.value = nodeData[node.id]?.test || '';
-    dataField.value = nodeData[node.id]?.data || '';
-    
-    // Center the popup
-    nodePopup.style.left = '50%';
-    nodePopup.style.top = '50%';
-    nodePopup.style.transform = 'translate(-50%, -50%)';
-    
-    popupOverlay.style.display = 'block';
-    nodePopup.style.display = 'block';
-    testField.focus();
+    // Drag handling
+    this.element.addEventListener("mousedown", (e) => {
+      if (!e.target.classList.contains("port")) {
+        editor.startNodeDrag(this, e);
+      }
+    });
+
+    // Port events
+    const ports = this.element.querySelectorAll(".port");
+    ports.forEach(port => {
+      port.addEventListener("mousedown", (e) => {
+        e.stopPropagation();
+        editor.startConnection(port);
+      });
+      
+      port.addEventListener("click", (e) => {
+        e.stopPropagation();
+        editor.handlePortClick(port, this);
+      });
+    });
+  }
+
+  destroy() {
+    this.element.remove();
+  }
 }
 
-// Hide node configuration popup
-function hideNodePopup() {
-    popupOverlay.style.display = 'none';
-    nodePopup.style.display = 'none';
-    currentEditingNode = null;
-}
+// Enhanced Connection class with selection
+class Connection {
+  constructor(sourceNode, targetNode, canvas) {
+    this.sourceNode = sourceNode;
+    this.targetNode = targetNode;
+    this.canvas = canvas;
+    this.selected = false;
+    this.path = null;
+  }
 
-// Save node data
-function saveNodeData() {
-    if (currentEditingNode) {
-        if (!nodeData[currentEditingNode.id]) {
-            nodeData[currentEditingNode.id] = {};
-        }
-        nodeData[currentEditingNode.id].test = testField.value;
-        nodeData[currentEditingNode.id].data = dataField.value;
-    }
-    hideNodePopup();
-}
-
-// Set canvas size
-function resizeCanvas() {
-    canvas.width = window.innerWidth - 200;
-    canvas.height = window.innerHeight;
-    drawGrid();
-}
-window.addEventListener('resize', resizeCanvas);
-resizeCanvas();
-
-// Update selection info display
-function updateSelectionInfo() {
-    const nodeCount = selectedNodes.size;
-    const connectionCount = selectedConnections.size;
-    const total = nodeCount + connectionCount;
+  update() {
+    const canvasRect = this.canvas.getBoundingClientRect();
+    const sourcePort = this.sourceNode.element.querySelector(".port-output");
+    const targetPort = this.targetNode.element.querySelector(".port-input");
     
-    if (total > 0) {
-        let text = '';
-        if (nodeCount > 0 && connectionCount > 0) {
-            text = `${nodeCount} node${nodeCount > 1 ? 's' : ''}, ${connectionCount} connection${connectionCount > 1 ? 's' : ''} selected`;
-        } else if (nodeCount > 0) {
-            text = `${nodeCount} node${nodeCount > 1 ? 's' : ''} selected`;
-        } else if (connectionCount > 0) {
-            text = `${connectionCount} connection${connectionCount > 1 ? 's' : ''} selected`;
-        }
-        selectionInfo.textContent = text;
-        selectionInfo.style.display = 'block';
-    } else {
-        selectionInfo.style.display = 'none';
-    }
-}
+    const sourceRect = sourcePort.getBoundingClientRect();
+    const targetRect = targetPort.getBoundingClientRect();
+    
+    const sx = sourceRect.left + sourceRect.width / 2 - canvasRect.left;
+    const sy = sourceRect.top + sourceRect.height / 2 - canvasRect.top;
+    const tx = targetRect.left + targetRect.width / 2 - canvasRect.left;
+    const ty = targetRect.top + targetRect.height / 2 - canvasRect.top;
+    
+    this.path = { sx, sy, tx, ty };
+  }
 
-// Calculate distance from point to bezier curve (approximation)
-function distanceToConnection(px, py, conn) {
-    const startNode = nodes.find(n => n.id === conn.fromNode);
-    const endNode = nodes.find(n => n.id === conn.toNode);
-    if (!startNode || !endNode) return Infinity;
-
-    const canvasRect = canvas.getBoundingClientRect();
-    const startPort = startNode.element.querySelector('.port-output');
-    const endPort = endNode.element.querySelector('.port-input');
-    const startRect = startPort.getBoundingClientRect();
-    const endRect = endPort.getBoundingClientRect();
+  distanceToPoint(px, py) {
+    if (!this.path) return Infinity;
     
-    const startX = startRect.left + startRect.width / 2 - canvasRect.left;
-    const startY = startRect.top + startRect.height / 2 - canvasRect.top;
-    const endX = endRect.left + endRect.width / 2 - canvasRect.left;
-    const endY = endRect.top + endRect.height / 2 - canvasRect.top;
+    const { sx, sy, tx, ty } = this.path;
+    const cp1x = sx + (tx - sx) / 2;
+    const cp1y = sy;
+    const cp2x = tx - (tx - sx) / 2;
+    const cp2y = ty;
     
-    const cp1x = startX + (endX - startX) / 2;
-    const cp1y = startY;
-    const cp2x = endX - (endX - startX) / 2;
-    const cp2y = endY;
-    
-    // Sample points along the bezier curve and find minimum distance
     let minDistance = Infinity;
-    const samples = 50;
-    
-    for (let i = 0; i <= samples; i++) {
-        const t = i / samples;
-        const t2 = t * t;
-        const t3 = t2 * t;
-        const mt = 1 - t;
-        const mt2 = mt * mt;
-        const mt3 = mt2 * mt;
-        
-        // Bezier curve formula
-        const x = mt3 * startX + 3 * mt2 * t * cp1x + 3 * mt * t2 * cp2x + t3 * endX;
-        const y = mt3 * startY + 3 * mt2 * t * cp1y + 3 * mt * t2 * cp2y + t3 * endY;
-        
-        const dx = px - x;
-        const dy = py - y;
-        const distance = Math.sqrt(dx * dx + dy * dy);
-        
-        if (distance < minDistance) {
-            minDistance = distance;
-        }
+    for (let i = 0; i <= 50; i++) {
+      const t = i / 50;
+      const t2 = t * t;
+      const t3 = t2 * t;
+      const mt = 1 - t;
+      const mt2 = mt * mt;
+      const mt3 = mt2 * mt;
+      
+      const x = mt3 * sx + 3 * mt2 * t * cp1x + 3 * mt * t2 * cp2x + t3 * tx;
+      const y = mt3 * sy + 3 * mt2 * t * cp1y + 3 * mt * t2 * cp2y + t3 * ty;
+      
+      const distance = Math.sqrt((px - x) ** 2 + (py - y) ** 2);
+      minDistance = Math.min(minDistance, distance);
     }
     
     return minDistance;
-}
-
-// Find connection at given point
-function getConnectionAtPoint(x, y) {
-    const threshold = 12; // Increased threshold for easier clicking
-    let closestConnection = null;
-    let closestDistance = threshold;
-    
-    connections.forEach((conn, index) => {
-        const distance = distanceToConnection(x, y, conn);
-        if (distance < closestDistance) {
-            closestConnection = index;
-            closestDistance = distance;
-        }
-    });
-    
-    return closestConnection;
-}
-
-// Draw grid and connections
-function drawGrid() {
-    const gridSize = 20;
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.beginPath();
-    ctx.strokeStyle = '#ddd';
-    ctx.lineWidth = 1;
-
-    // Draw grid
-    for (let x = 0; x <= canvas.width; x += gridSize) {
-        ctx.moveTo(x, 0);
-        ctx.lineTo(x, canvas.height);
-    }
-    for (let y = 0; y <= canvas.height; y += gridSize) {
-        ctx.moveTo(0, y);
-        ctx.lineTo(canvas.width, y);
-    }
-    ctx.stroke();
-
-    // Draw connections
-    ctx.strokeStyle = '#333';
-    ctx.lineWidth = 2;
-    const canvasRect = canvas.getBoundingClientRect();
-    connections.forEach((conn, index) => {
-        const startNode = nodes.find(n => n.id === conn.fromNode);
-        const endNode = nodes.find(n => n.id === conn.toNode);
-        if (startNode && endNode) {
-            const startPort = startNode.element.querySelector('.port-output');
-            const endPort = endNode.element.querySelector('.port-input');
-            const startRect = startPort.getBoundingClientRect();
-            const endRect = endPort.getBoundingClientRect();
-            const startX = startRect.left + startRect.width / 2 - canvasRect.left;
-            const startY = startRect.top + startRect.height / 2 - canvasRect.top;
-            const endX = endRect.left + endRect.width / 2 - canvasRect.left;
-            const endY = endRect.top + endRect.height / 2 - canvasRect.top;
-            ctx.beginPath();
-            ctx.strokeStyle = selectedConnections.has(index) ? '#007bff' : '#333';
-            ctx.lineWidth = selectedConnections.has(index) ? 4 : 2;
-            ctx.moveTo(startX, startY);
-            const cp1x = startX + (endX - startX) / 2;
-            const cp1y = startY;
-            const cp2x = endX - (endX - startX) / 2;
-            const cp2y = endY;
-            ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, endX, endY);
-            ctx.stroke();
-            
-            // Store connection path for later reference
-            conn._path = { startX, startY, endX, endY, cp1x, cp1y, cp2x, cp2y };
-        }
-    });
-
-    // Draw temporary connection line during drag
-    if (isDraggingConnection && currentLine) {
-        ctx.beginPath();
-        ctx.strokeStyle = '#333';
-        ctx.lineWidth = 2;
-        ctx.moveTo(currentLine.startX, currentLine.startY);
-        ctx.bezierCurveTo(
-            currentLine.startX + (currentLine.endX - currentLine.startX) / 2, currentLine.startY,
-            currentLine.endX - (currentLine.endX - currentLine.startX) / 2, currentLine.endY,
-            currentLine.endX, currentLine.endY
-        );
-        ctx.stroke();
-    }
-
-    // Draw selection box
-    if (isSelecting && selectionBox) {
-        ctx.beginPath();
-        ctx.strokeStyle = '#007bff';
-        ctx.lineWidth = 2;
-        ctx.setLineDash([5, 5]);
-        ctx.fillStyle = 'rgba(0, 123, 255, 0.1)';
-        
-        const width = selectionBox.width;
-        const height = selectionBox.height;
-        
-        ctx.fillRect(selectionBox.x, selectionBox.y, width, height);
-        ctx.strokeRect(selectionBox.x, selectionBox.y, width, height);
-        ctx.setLineDash([]);
-    }
-
-    // Update node positions and selection state
-    nodes.forEach(node => {
-        const div = node.element;
-        div.style.left = (node.x + 200) + 'px';
-        div.style.top = node.y + 'px';
-        div.classList.toggle('selected', selectedNodes.has(node));
-    });
-}
-
-// Check if a point is inside a rectangle
-function isPointInRect(x, y, rect) {
-    return x >= rect.x && x <= rect.x + rect.width && 
-            y >= rect.y && y <= rect.y + rect.height;
-}
-
-// Check if two rectangles intersect
-function rectsIntersect(rect1, rect2) {
-    return !(rect1.x + rect1.width < rect2.x || 
-            rect2.x + rect2.width < rect1.x || 
-            rect1.y + rect1.height < rect2.y || 
-            rect2.y + rect2.height < rect1.y);
-}
-
-// Get nodes within selection box
-function getNodesInSelection() {
-    if (!selectionBox) return [];
-    
-    return nodes.filter(node => {
-        const nodeRect = {
-            x: node.x,
-            y: node.y,
-            width: 120,
-            height: 30
-        };
-        return rectsIntersect(selectionBox, nodeRect);
-    });
-}
-
-// Check if a bezier curve intersects with a rectangle
-function bezierIntersectsRect(startX, startY, cp1x, cp1y, cp2x, cp2y, endX, endY, rect) {
-    // Sample points along the bezier curve and check if any are inside the rectangle
-    const samples = 100;
-    
-    for (let i = 0; i <= samples; i++) {
-        const t = i / samples;
-        const t2 = t * t;
-        const t3 = t2 * t;
-        const mt = 1 - t;
-        const mt2 = mt * mt;
-        const mt3 = mt2 * mt;
-        
-        // Bezier curve formula
-        const x = mt3 * startX + 3 * mt2 * t * cp1x + 3 * mt * t2 * cp2x + t3 * endX;
-        const y = mt3 * startY + 3 * mt2 * t * cp1y + 3 * mt * t2 * cp2y + t3 * endY;
-        
-        // Check if point is inside rectangle
-        if (x >= rect.x && x <= rect.x + rect.width && 
-            y >= rect.y && y <= rect.y + rect.height) {
-            return true;
-        }
-    }
-    
-    return false;
-}
-
-// Get connections within selection box
-function getConnectionsInSelection() {
-    if (!selectionBox) return [];
-    
-    const connectionsInSelection = [];
-    const canvasRect = canvas.getBoundingClientRect();
-    
-    connections.forEach((conn, index) => {
-        const startNode = nodes.find(n => n.id === conn.fromNode);
-        const endNode = nodes.find(n => n.id === conn.toNode);
-        
-        if (startNode && endNode) {
-            const startPort = startNode.element.querySelector('.port-output');
-            const endPort = endNode.element.querySelector('.port-input');
-            const startRect = startPort.getBoundingClientRect();
-            const endRect = endPort.getBoundingClientRect();
-            
-            const startX = startRect.left + startRect.width / 2 - canvasRect.left;
-            const startY = startRect.top + startRect.height / 2 - canvasRect.top;
-            const endX = endRect.left + endRect.width / 2 - canvasRect.left;
-            const endY = endRect.top + endRect.height / 2 - canvasRect.top;
-            
-            const cp1x = startX + (endX - startX) / 2;
-            const cp1y = startY;
-            const cp2x = endX - (endX - startX) / 2;
-            const cp2y = endY;
-            
-            if (bezierIntersectsRect(startX, startY, cp1x, cp1y, cp2x, cp2y, endX, endY, selectionBox)) {
-                connectionsInSelection.push(index);
-            }
-        }
-    });
-    
-    return connectionsInSelection;
-}
-
-// Update sidebar to show only the five node types
-function updateSidebar() {
-    const nodeList = document.getElementById('nodeList');
-    nodeList.innerHTML = '';
-
-    // Show only the specified node types
-    nodeTypes.forEach(type => {
-        const div = document.createElement('div');
-        div.className = 'sidebar-node';
-        div.draggable = true;
-        div.dataset.type = type;
-        div.innerText = type;
-        nodeList.appendChild(div);
-        div.addEventListener('dragstart', (e) => handleDragStart(e, type));
-        div.addEventListener('dragend', (e) => handleDragEnd(e, type));
-    });
-}
-
-// Handle drag start from sidebar
-function handleDragStart(e, type) {
-    isDraggingFromSidebar = true;
-    e.dataTransfer.setData('text/plain', type);
-    const sidebarNode = document.querySelector(`.sidebar-node[data-type="${type}"]`);
-    sidebarNode.classList.add('dragging');
-}
-
-// Handle drag end from sidebar
-function handleDragEnd(e, type) {
-    const sidebarNode = document.querySelector(`.sidebar-node[data-type="${type}"]`);
-    sidebarNode.classList.remove('dragging');
-}
-
-// Handle drop on canvas
-canvas.addEventListener('dragover', (e) => {
-    e.preventDefault();
-});
-
-canvas.addEventListener('drop', (e) => {
-    e.preventDefault();
-    if (isDraggingFromSidebar) {
-        const type = e.dataTransfer.getData('text/plain');
-        const x = e.clientX - 200;
-        const y = e.clientY;
-        if (x >= 0) {
-            addNode(type, x, y);
-        }
-        isDraggingFromSidebar = false;
-    }
-});
-
-// Canvas mouse events for selection box and connection selection
-canvas.addEventListener('mousedown', (e) => {
-    const canvasRect = canvas.getBoundingClientRect();
-    const x = e.clientX - canvasRect.left;
-    const y = e.clientY - canvasRect.top;
-    
-    // Check if clicking on a connection line first
-    const clickedConnection = getConnectionAtPoint(x, y);
-    
-    if (clickedConnection !== null) {
-        e.preventDefault();
-        e.stopPropagation();
-        // Clicked on a connection line
-        if (!e.ctrlKey && !e.metaKey) {
-            selectedNodes.clear();
-            selectedConnections.clear();
-            selectedConnection = clickedConnection;
-            selectedConnections.add(clickedConnection);
-            nodes.forEach(n => n.element.querySelectorAll('.port').forEach(p => p.classList.remove('selected')));
-        } else {
-            selectedConnection = clickedConnection;
-            if (selectedConnections.has(clickedConnection)) {
-                selectedConnections.delete(clickedConnection);
-            } else {
-                selectedConnections.add(clickedConnection);
-            }
-        }
-        drawGrid();
-        updateSelectionInfo();
-        return;
-    }
-    
-    // Check if clicking on empty space (not on a node or port)
-    const clickedElement = document.elementFromPoint(e.clientX, e.clientY);
-    if (clickedElement === canvas) {
-        isSelecting = true;
-        selectionStart = { x, y };
-        selectionEnd = { x, y };
-        
-        // Clear selection if not holding Ctrl/Cmd
-        if (!e.ctrlKey && !e.metaKey) {
-            selectedNodes.clear();
-            selectedConnections.clear();
-            selectedConnection = null;
-            nodes.forEach(n => n.element.querySelectorAll('.port').forEach(p => p.classList.remove('selected')));
-        }
-        
-        drawGrid();
-        updateSelectionInfo();
-    }
-});
-
-// Add click event for connection selection (separate from mousedown for drag operations)
-canvas.addEventListener('click', (e) => {
-    const canvasRect = canvas.getBoundingClientRect();
-    const x = e.clientX - canvasRect.left;
-    const y = e.clientY - canvasRect.top;
-    
-    // Check if clicking on a connection line
-    const clickedConnection = getConnectionAtPoint(x, y);
-    
-    if (clickedConnection !== null) {
-        e.preventDefault();
-        e.stopPropagation();
-        
-        if (!e.ctrlKey && !e.metaKey) {
-            selectedNodes.clear();
-            selectedConnection = clickedConnection;
-            nodes.forEach(n => n.element.querySelectorAll('.port').forEach(p => p.classList.remove('selected')));
-        }
-        
-        drawGrid();
-        updateSelectionInfo();
-    }
-});
-
-canvas.addEventListener('mousemove', (e) => {
-    if (isSelecting) {
-        const canvasRect = canvas.getBoundingClientRect();
-        selectionEnd = {
-            x: e.clientX - canvasRect.left,
-            y: e.clientY - canvasRect.top
-        };
-        
-        // Calculate selection box
-        selectionBox = {
-            x: Math.min(selectionStart.x, selectionEnd.x),
-            y: Math.min(selectionStart.y, selectionEnd.y),
-            width: Math.abs(selectionEnd.x - selectionStart.x),
-            height: Math.abs(selectionEnd.y - selectionStart.y)
-        };
-        
-        drawGrid();
-    }
-});
-
-canvas.addEventListener('mouseup', (e) => {
-    if (isSelecting) {
-        const nodesInSelection = getNodesInSelection();
-        const connectionsInSelection = getConnectionsInSelection();
-        
-        // Add nodes to selection
-        if (e.ctrlKey || e.metaKey) {
-            // Toggle selection for Ctrl+click
-            nodesInSelection.forEach(node => {
-                if (selectedNodes.has(node)) {
-                    selectedNodes.delete(node);
-                } else {
-                    selectedNodes.add(node);
-                }
-            });
-            
-            // Toggle connections
-            connectionsInSelection.forEach(connIndex => {
-                if (selectedConnections.has(connIndex)) {
-                    selectedConnections.delete(connIndex);
-                } else {
-                    selectedConnections.add(connIndex);
-                }
-            });
-        } else {
-            // Replace selection
-            selectedNodes.clear();
-            selectedConnections.clear();
-            nodesInSelection.forEach(node => selectedNodes.add(node));
-            connectionsInSelection.forEach(connIndex => selectedConnections.add(connIndex));
-        }
-        
-        // Update backward compatibility
-        selectedConnection = selectedConnections.size === 1 ? Array.from(selectedConnections)[0] : null;
-        
-        isSelecting = false;
-        selectionBox = null;
-        drawGrid();
-        updateSelectionInfo();
-    }
-});
-
-// Add a new node
-function addNode(type, x, y) {
-    const node = {
-        id: Date.now(),
-        type: type,
-        x: Math.round((x - 10) / 50) * 50,
-        y: Math.round((y - 10) / 50) * 50,
-        element: null
-    };
-
-    const div = document.createElement('div');
-    div.className = 'node';
-    div.innerText = type;
-
-    // Add input and output ports
-    const inputPort = document.createElement('div');
-    inputPort.className = 'port port-input';
-    inputPort.dataset.nodeId = node.id;
-    inputPort.dataset.portType = 'input';
-    div.appendChild(inputPort);
-
-    const outputPort = document.createElement('div');
-    outputPort.className = 'port port-output';
-    outputPort.dataset.nodeId = node.id;
-    outputPort.dataset.portType = 'output';
-    div.appendChild(outputPort);
-
-    div.style.left = (node.x + 200) + 'px';
-    div.style.top = node.y + 'px';
-    document.body.appendChild(div);
-    node.element = div;
-
-    // Node selection
-    div.addEventListener('click', (e) => {
-        if (!e.target.classList.contains('port')) {
-            e.stopPropagation();
-            
-            if (e.ctrlKey || e.metaKey) {
-                // Toggle selection with Ctrl/Cmd
-                if (selectedNodes.has(node)) {
-                    selectedNodes.delete(node);
-                } else {
-                    selectedNodes.add(node);
-                }
-            } else {
-                // Single selection
-                selectedNodes.clear();
-                selectedConnections.clear();
-                selectedNodes.add(node);
-            }
-            
-            selectedConnection = null;
-            nodes.forEach(n => n.element.querySelectorAll('.port').forEach(p => p.classList.remove('selected')));
-            drawGrid();
-            updateSelectionInfo();
-        }
-    });
-
-    // Double-click to open configuration popup
-    div.addEventListener('dblclick', (e) => {
-        if (!e.target.classList.contains('port')) {
-            e.stopPropagation();
-            showNodePopup(node);
-        }
-    });
-
-    // Drag functionality for nodes
-    let isDragging = false;
-    let offsetX, offsetY;
-
-    div.addEventListener('mousedown', (e) => {
-        if (!e.target.classList.contains('port')) {
-            isDragging = true;
-            draggingNode = node;
-            offsetX = e.clientX - node.x - 200;
-            offsetY = e.clientY - node.y;
-            
-            // If this node isn't selected, make it the only selection
-            if (!selectedNodes.has(node) && !e.ctrlKey && !e.metaKey) {
-                selectedNodes.clear();
-                selectedNodes.add(node);
-                updateSelectionInfo();
-            }
-        }
-    });
-
-    document.addEventListener('mousemove', (e) => {
-        if (isDragging && draggingNode === node) {
-            const deltaX = (e.clientX - offsetX - 200) - node.x;
-            const deltaY = (e.clientY - offsetY) - node.y;
-            
-            // Move all selected nodes
-            selectedNodes.forEach(selectedNode => {
-                let newX = selectedNode.x + deltaX;
-                selectedNode.x = Math.max(0, newX);
-                selectedNode.y = selectedNode.y + deltaY;
-            });
-            
-            drawGrid();
-        }
-    });
-
-    document.addEventListener('mouseup', (e) => {
-        if (isDragging && draggingNode === node) {
-            // Snap all selected nodes to grid
-            selectedNodes.forEach(selectedNode => {
-                selectedNode.x = Math.max(0, Math.round(selectedNode.x / 50) * 50);
-                selectedNode.y = Math.round(selectedNode.y / 50) * 50;
-            });
-            drawGrid();
-        }
-        isDragging = false;
-        draggingNode = null;
-    });
-
-    // Handle connection dragging from ports
-    [inputPort, outputPort].forEach(port => {
-        port.addEventListener('mousedown', (e) => {
-            e.stopPropagation();
-            isDraggingConnection = true;
-            startPort = port;
-            const rect = port.getBoundingClientRect();
-            const canvasRect = canvas.getBoundingClientRect();
-            currentLine = {
-                startX: rect.left + rect.width / 2 - canvasRect.left,
-                startY: rect.top + rect.height / 2 - canvasRect.top,
-                endX: rect.left + rect.width / 2 - canvasRect.left,
-                endY: rect.top + rect.height / 2 - canvasRect.top
-            };
-        });
-
-        port.addEventListener('click', (e) => {
-            e.stopPropagation();
-            selectedNodes.clear();
-            selectedConnections.clear();
-            selectedConnection = null;
-            nodes.forEach(n => n.element.classList.remove('selected'));
-            nodes.forEach(n => n.element.querySelectorAll('.port').forEach(p => p.classList.remove('selected')));
-            port.classList.add('selected');
-            connections.forEach((c, index) => {
-                if (
-                    (c.fromNode === parseInt(port.dataset.nodeId) && port.dataset.portType === 'output') ||
-                    (c.toNode === parseInt(port.dataset.nodeId) && port.dataset.portType === 'input')
-                ) {
-                    selectedConnection = index;
-                    selectedConnections.clear();
-                    selectedConnections.add(index);
-                }
-            });
-            drawGrid();
-            updateSelectionInfo();
-        });
-    });
-
-    document.addEventListener('mousemove', (e) => {
-        if (isDraggingConnection && startPort) {
-            const canvasRect = canvas.getBoundingClientRect();
-            currentLine.endX = e.clientX - canvasRect.left;
-            currentLine.endY = e.clientY - canvasRect.top;
-            drawGrid();
-        }
-    });
-
-    document.addEventListener('mouseup', (e) => {
-        if (isDraggingConnection && startPort && e.target.classList.contains('port')) {
-            const endPort = e.target;
-            if (startPort !== endPort && startPort.dataset.portType !== endPort.dataset.portType) {
-                const fromNode = parseInt(startPort.dataset.nodeId);
-                const toNode = parseInt(endPort.dataset.nodeId);
-                if (startPort.dataset.portType === 'output') {
-                    connections.push({ fromNode, toNode });
-                } else {
-                    connections.push({ fromNode: toNode, toNode: fromNode });
-                }
-            }
-        }
-        isDraggingConnection = false;
-        startPort = null;
-        currentLine = null;
-        drawGrid();
-    });
-
-    nodes.push(node);
-    drawGrid();
-}
-
-// Handle deletion with Delete or Backspace key
-document.addEventListener('keydown', (e) => {
-    if (e.key === 'Delete' || e.key === 'Backspace') {
-        if (selectedNodes.size > 0) {
-            // Delete selected nodes and their stored data
-            const nodesToDelete = Array.from(selectedNodes);
-            nodesToDelete.forEach(node => {
-                nodes = nodes.filter(n => n !== node);
-                connections = connections.filter(c => c.fromNode !== node.id && c.toNode !== node.id);
-                node.element.remove();
-                // Clean up stored node data
-                delete nodeData[node.id];
-            });
-            selectedNodes.clear();
-        }
-        
-        if (selectedConnections.size > 0) {
-            // Delete selected connections (sort indices in descending order to avoid index shifting)
-            const connectionsToDelete = Array.from(selectedConnections).sort((a, b) => b - a);
-            connectionsToDelete.forEach(index => {
-                connections.splice(index, 1);
-            });
-            selectedConnections.clear();
-            selectedConnection = null;
-            nodes.forEach(n => n.element.querySelectorAll('.port').forEach(p => p.classList.remove('selected')));
-        } else if (selectedConnection !== null && selectedConnections.size === 0) {
-            // Handle backward compatibility - single connection deletion
-            connections.splice(selectedConnection, 1);
-            selectedConnection = null;
-            nodes.forEach(n => n.element.querySelectorAll('.port').forEach(p => p.classList.remove('selected')));
-        }
-        
-        drawGrid();
-        updateSelectionInfo();
-    }
-});
-
-// Select all with Ctrl+A
-document.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key === 'a') {
-        e.preventDefault();
-        selectedNodes.clear();
-        selectedConnections.clear();
-        nodes.forEach(node => selectedNodes.add(node));
-        connections.forEach((conn, index) => selectedConnections.add(index));
-        selectedConnection = null;
-        drawGrid();
-        updateSelectionInfo();
-    }
-});
-
-// Initial grid draw and sidebar update
-drawGrid();
-updateSidebar();
-updateSelectionInfo();
-
-let tabs = [];
-let currentTabIndex = -1;
-
-function createTab(name) {
-  const newTab = {
-    name: name || `Flow ${tabs.length + 1}`,
-    nodes: [],
-    connections: [],
-    nodeData: {}
-  };
-  tabs.push(newTab);
-  switchTab(tabs.length - 1);
-}
-
-
-function updateTabBar() {
-  const tabsDiv = document.getElementById('tabs');
-  tabsDiv.innerHTML = '';
-
-  tabs.forEach((tab, i) => {
-    const btn = document.createElement('div');
-    btn.className = 'tab' + (i === currentTabIndex ? ' active' : '');
-    btn.innerText = tab.name;
-    btn.onclick = () => switchTab(i);
-    tabsDiv.appendChild(btn);
-  });
-
-  // Add the "+" tab
-  const addBtn = document.createElement('button');
-  addBtn.className = 'tab add-tab';
-  addBtn.innerText = '+';
-  addBtn.onclick = () => createTab();
-  tabsDiv.appendChild(addBtn);
-}
-
-
-function switchTab(index) {
-  if (currentTabIndex !== -1) {
-    // Save current workspace
-    tabs[currentTabIndex].nodes = nodes;
-    tabs[currentTabIndex].connections = connections;
-    tabs[currentTabIndex].nodeData = nodeData;
   }
 
-  // Load new workspace
-  currentTabIndex = index;
-  const tab = tabs[currentTabIndex];
-
-  nodes = tab.nodes || [];
-  connections = tab.connections || [];
-  nodeData = tab.nodeData || {};
-
-  // Clear old DOM nodes
-  document.querySelectorAll('.node').forEach(el => el.remove());
-
-  // Reattach each node’s DOM element
-  nodes.forEach(n => document.body.appendChild(n.element));
-
-  drawGrid();
-  updateSelectionInfo();
-  updateTabBar();
+  setSelected(selected) {
+    this.selected = selected;
+  }
 }
 
+// Enhanced Graph class with selection and interaction
+class Graph {
+  constructor(container, canvas) {
+    this.container = container;
+    this.canvas = canvas;
+    this.ctx = canvas.getContext("2d");
+    this.nodes = new Map();
+    this.connections = [];
+    this.selectedNodes = new Set();
+    this.selectedConnections = new Set();
+  }
 
-document.getElementById('addTabBtn').addEventListener('click', () => {
-  createTab();
+  addNode(node) {
+    this.nodes.set(node.id, node);
+    this.container.appendChild(node.element);
+  }
+
+  removeNode(nodeId) {
+    const node = this.nodes.get(nodeId);
+    if (node) {
+      // Remove connections
+      this.connections = this.connections.filter(conn => 
+        conn.sourceNode.id !== nodeId && conn.targetNode.id !== nodeId
+      );
+      node.destroy();
+      this.nodes.delete(nodeId);
+    }
+  }
+
+  connect(sourceId, targetId) {
+    const source = this.nodes.get(sourceId);
+    const target = this.nodes.get(targetId);
+    if (source && target) {
+      // Check if connection already exists
+      const exists = this.connections.some(conn => 
+        conn.sourceNode.id === sourceId && conn.targetNode.id === targetId
+      );
+      if (!exists) {
+        const connection = new Connection(source, target, this.canvas);
+        this.connections.push(connection);
+      }
+    }
+  }
+
+  updateConnections() {
+    this.connections.forEach(c => c.update());
+  }
+
+  render() {
+    this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+    
+    // Draw grid
+    this.drawGrid();
+    
+    // Update and draw connections
+    this.updateConnections();
+    this.connections.forEach(conn => this.drawConnection(conn));
+  }
+
+  drawGrid() {
+    const gridSize = 20;
+    this.ctx.strokeStyle = "#ddd";
+    this.ctx.lineWidth = 1;
+    this.ctx.beginPath();
+    
+    for (let x = 0; x <= this.canvas.width; x += gridSize) {
+      this.ctx.moveTo(x, 0);
+      this.ctx.lineTo(x, this.canvas.height);
+    }
+    for (let y = 0; y <= this.canvas.height; y += gridSize) {
+      this.ctx.moveTo(0, y);
+      this.ctx.lineTo(this.canvas.width, y);
+    }
+    this.ctx.stroke();
+  }
+
+  drawConnection(conn) {
+    if (!conn.path) return;
+    
+    const { sx, sy, tx, ty } = conn.path;
+    const cp1x = sx + (tx - sx) / 2;
+    const cp1y = sy;
+    const cp2x = tx - (tx - sx) / 2;
+    const cp2y = ty;
+    
+    this.ctx.beginPath();
+    this.ctx.strokeStyle = conn.selected ? "#007bff" : "#333";
+    this.ctx.lineWidth = conn.selected ? 4 : 2;
+    this.ctx.moveTo(sx, sy);
+    this.ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, tx, ty);
+    this.ctx.stroke();
+  }
+
+  getConnectionAt(x, y) {
+    const threshold = 12;
+    return this.connections.find(conn => conn.distanceToPoint(x, y) < threshold);
+  }
+
+  selectNode(node, multi = false) {
+    if (!multi) {
+      this.selectedNodes.clear();
+      this.selectedConnections.clear();
+    }
+    
+    if (this.selectedNodes.has(node)) {
+      this.selectedNodes.delete(node);
+    } else {
+      this.selectedNodes.add(node);
+    }
+    
+    this.updateSelection();
+  }
+
+  selectConnection(conn, multi = false) {
+    if (!multi) {
+      this.selectedNodes.clear();
+      this.selectedConnections.clear();
+    }
+    
+    if (this.selectedConnections.has(conn)) {
+      this.selectedConnections.delete(conn);
+    } else {
+      this.selectedConnections.add(conn);
+    }
+    
+    this.updateSelection();
+  }
+
+  updateSelection() {
+    // Update node selection state
+    this.nodes.forEach(node => {
+      node.setSelected(this.selectedNodes.has(node));
+    });
+    
+    // Update connection selection state
+    this.connections.forEach(conn => {
+      conn.setSelected(this.selectedConnections.has(conn));
+    });
+    
+    // Update selection info
+    this.updateSelectionInfo();
+  }
+
+  updateSelectionInfo() {
+    const nodeCount = this.selectedNodes.size;
+    const connCount = this.selectedConnections.size;
+    const total = nodeCount + connCount;
+    
+    const info = document.getElementById("selectionInfo");
+    if (total > 0) {
+      let text = "";
+      if (nodeCount > 0 && connCount > 0) {
+        text = `${nodeCount} node${nodeCount > 1 ? 's' : ''}, ${connCount} connection${connCount > 1 ? 's' : ''} selected`;
+      } else if (nodeCount > 0) {
+        text = `${nodeCount} node${nodeCount > 1 ? 's' : ''} selected`;
+      } else {
+        text = `${connCount} connection${connCount > 1 ? 's' : ''} selected`;
+      }
+      info.textContent = text;
+      info.style.display = "block";
+    } else {
+      info.style.display = "none";
+    }
+  }
+
+  deleteSelected() {
+    // Delete selected nodes
+    this.selectedNodes.forEach(node => {
+      this.removeNode(node.id);
+    });
+    
+    // Delete selected connections
+    this.selectedConnections.forEach(conn => {
+      const index = this.connections.indexOf(conn);
+      if (index > -1) this.connections.splice(index, 1);
+    });
+    
+    this.selectedNodes.clear();
+    this.selectedConnections.clear();
+    this.updateSelection();
+  }
+
+  toJSON() {
+    const nodes = Array.from(this.nodes.values()).map(node => ({
+      id: node.id,
+      type: node.type,
+      x: node.x,
+      y: node.y,
+      data: node.data
+    }));
+
+    const connections = this.connections.map(conn => ({
+      source: conn.sourceNode.id,
+      target: conn.targetNode.id
+    }));
+
+    return {
+      nodes,
+      connections
+    };
+  }
+}
+
+// Main Editor class
+class NodeEditor {
+  constructor() {
+    this.canvas = document.getElementById("canvas");
+    this.container = document.body;
+    this.graph = new Graph(this.container, this.canvas);
+    this.nodeTypes = ["DataSet", "DataLoader", "Linear", "Conv2d", "Dropout", "ReLU", "Sigmoid"];
+    this.nextNodeId = 1;
+    
+    // Interaction state
+    this.dragging = null;
+    this.dragOffset = { x: 0, y: 0 };
+    this.connecting = false;
+    this.connectionStart = null;
+    this.tempLine = null;
+    
+    this.setupCanvas();
+    this.setupSidebar();
+    this.setupEvents();
+    this.setupGenerateButton();
+  }
+
+  setupGenerateButton() {
+    // Find or create generate button
+    let generateBtn = document.getElementById("generateBtn");
+    if (!generateBtn) {
+      generateBtn = document.createElement("button");
+      generateBtn.id = "generateBtn";
+      generateBtn.textContent = "Generate JSON";
+      generateBtn.style.cssText = `
+        position: fixed;
+        top: 10px;
+        right: 10px;
+        padding: 10px 20px;
+        background: #28a745;
+        color: white;
+        border: none;
+        border-radius: 4px;
+        cursor: pointer;
+        font-size: 14px;
+        z-index: 100;
+      `;
+      document.body.appendChild(generateBtn);
+    }
+    
+    generateBtn.onclick = () => this.showJSONPopup();
+  }
+
+  setupCanvas() {
+    this.canvas.width = window.innerWidth - 200;
+    this.canvas.height = window.innerHeight;
+    window.addEventListener("resize", () => {
+      this.canvas.width = window.innerWidth - 200;
+      this.canvas.height = window.innerHeight;
+      this.graph.render();
+    });
+  }
+
+  setupSidebar() {
+    const nodeList = document.getElementById("nodeList");
+    nodeList.innerHTML = "";
+    
+    this.nodeTypes.forEach(type => {
+      const div = document.createElement("div");
+      div.className = "sidebar-node";
+      div.draggable = true;
+      div.textContent = type;
+      div.addEventListener("dragstart", e => e.dataTransfer.setData("text/plain", type));
+      nodeList.appendChild(div);
+    });
+  }
+
+  setupEvents() {
+    // Canvas drop
+    this.canvas.addEventListener("dragover", e => e.preventDefault());
+    this.canvas.addEventListener("drop", e => {
+      e.preventDefault();
+      const type = e.dataTransfer.getData("text/plain");
+      if (type && this.nodeTypes.includes(type)) {
+        this.addNode(type, e.clientX - 200, e.clientY);
+      }
+    });
+
+    // Canvas click for connection selection
+    this.canvas.addEventListener("click", e => {
+      const rect = this.canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      const conn = this.graph.getConnectionAt(x, y);
+      
+      if (conn) {
+        e.stopPropagation();
+        this.graph.selectConnection(conn, e.ctrlKey || e.metaKey);
+      } else {
+        if (!e.ctrlKey && !e.metaKey) {
+          this.graph.selectedNodes.clear();
+          this.graph.selectedConnections.clear();
+          this.graph.updateSelection();
+        }
+      }
+      this.graph.render();
+    });
+
+    // Global mouse events
+    document.addEventListener("mousemove", e => {
+      if (this.dragging) {
+        const newX = Math.max(0, e.clientX - this.dragOffset.x - 200);
+        const newY = e.clientY - this.dragOffset.y;
+        
+        // Move all selected nodes
+        const deltaX = newX - this.dragging.x;
+        const deltaY = newY - this.dragging.y;
+        
+        this.graph.selectedNodes.forEach(node => {
+          node.updatePosition(node.x + deltaX, node.y + deltaY);
+        });
+        
+        this.graph.render();
+      }
+      
+      if (this.connecting && this.tempLine) {
+        const rect = this.canvas.getBoundingClientRect();
+        this.tempLine.endX = e.clientX - rect.left;
+        this.tempLine.endY = e.clientY - rect.top;
+        this.drawTempConnection();
+      }
+    });
+
+    document.addEventListener("mouseup", e => {
+      if (this.dragging) {
+        // Snap to grid
+        this.graph.selectedNodes.forEach(node => {
+          const snappedX = Math.max(0, Math.round(node.x / 50) * 50);
+          const snappedY = Math.round(node.y / 50) * 50;
+          node.updatePosition(snappedX, snappedY);
+        });
+        this.dragging = null;
+        this.graph.render();
+      }
+      
+      if (this.connecting) {
+        const target = e.target;
+        if (target.classList.contains("port") && target !== this.connectionStart) {
+          const sourceNodeId = parseInt(this.connectionStart.dataset.nodeId);
+          const targetNodeId = parseInt(target.dataset.nodeId);
+          const sourceType = this.connectionStart.dataset.portType;
+          const targetType = target.dataset.portType;
+          
+          if (sourceType !== targetType) {
+            if (sourceType === "output") {
+              this.graph.connect(sourceNodeId, targetNodeId);
+            } else {
+              this.graph.connect(targetNodeId, sourceNodeId);
+            }
+          }
+        }
+        
+        this.connecting = false;
+        this.connectionStart = null;
+        this.tempLine = null;
+        this.graph.render();
+      }
+    });
+
+    // Keyboard events
+    document.addEventListener("keydown", e => {
+      if (e.key === "Delete" || e.key === "Backspace") {
+        this.graph.deleteSelected();
+        this.graph.render();
+      }
+      
+      if ((e.ctrlKey || e.metaKey) && e.key === "a") {
+        e.preventDefault();
+        this.graph.nodes.forEach(node => this.graph.selectedNodes.add(node));
+        this.graph.connections.forEach(conn => this.graph.selectedConnections.add(conn));
+        this.graph.updateSelection();
+        this.graph.render();
+      }
+    });
+  }
+
+  addNode(type, x, y) {
+    const node = new Node(this.nextNodeId++, type, Math.round((x - 10) / 50) * 50, Math.round((y - 10) / 50) * 50);
+    this.graph.addNode(node);
+    this.graph.render();
+  }
+
+  handleNodeClick(node, e) {
+    this.graph.selectNode(node, e.ctrlKey || e.metaKey);
+    this.graph.render();
+  }
+
+  startNodeDrag(node, e) {
+    if (!this.graph.selectedNodes.has(node) && !e.ctrlKey && !e.metaKey) {
+      this.graph.selectNode(node, false);
+    }
+    
+    this.dragging = node;
+    this.dragOffset.x = e.clientX - node.x - 200;
+    this.dragOffset.y = e.clientY - node.y;
+  }
+
+  startConnection(port) {
+    this.connecting = true;
+    this.connectionStart = port;
+    
+    const rect = port.getBoundingClientRect();
+    const canvasRect = this.canvas.getBoundingClientRect();
+    this.tempLine = {
+      startX: rect.left + rect.width / 2 - canvasRect.left,
+      startY: rect.top + rect.height / 2 - canvasRect.top,
+      endX: rect.left + rect.width / 2 - canvasRect.left,
+      endY: rect.top + rect.height / 2 - canvasRect.top
+    };
+  }
+
+  handlePortClick(port, node) {
+    this.graph.selectedNodes.clear();
+    this.graph.selectedConnections.clear();
+    
+    // Select connections to this port
+    const connections = this.graph.connections.filter(conn => {
+      const portType = port.dataset.portType;
+      return (portType === "output" && conn.sourceNode === node) ||
+             (portType === "input" && conn.targetNode === node);
+    });
+    
+    connections.forEach(conn => this.graph.selectedConnections.add(conn));
+    this.graph.updateSelection();
+    this.graph.render();
+  }
+
+  drawTempConnection() {
+    if (!this.tempLine) return;
+    
+    this.graph.render();
+    const ctx = this.graph.ctx;
+    const { startX, startY, endX, endY } = this.tempLine;
+    
+    ctx.beginPath();
+    ctx.strokeStyle = "#333";
+    ctx.lineWidth = 2;
+    ctx.moveTo(startX, startY);
+    ctx.bezierCurveTo(
+      startX + (endX - startX) / 2, startY,
+      endX - (endX - startX) / 2, endY,
+      endX, endY
+    );
+    ctx.stroke();
+  }
+
+  showNodeConfig(node) {
+    const popup = document.getElementById("nodePopup");
+    const overlay = document.getElementById("popupOverlay");
+    const title = document.getElementById("popupTitle");
+    const testField = document.getElementById("testField");
+    const dataField = document.getElementById("dataField");
+    
+    title.textContent = `${node.type} Configuration`;
+    testField.value = node.data.test || "";
+    dataField.value = node.data.data || "";
+    
+    overlay.style.display = "block";
+    popup.style.display = "block";
+    
+    const save = () => {
+      node.data.test = testField.value;
+      node.data.data = dataField.value;
+      overlay.style.display = "none";
+      popup.style.display = "none";
+    };
+    
+    const cancel = () => {
+      overlay.style.display = "none";
+      popup.style.display = "none";
+    };
+    
+    document.getElementById("submitBtn").onclick = save;
+    document.getElementById("cancelBtn").onclick = cancel;
+    overlay.onclick = cancel;
+  }
+
+showJSONPopup() {
+  const jsonData = this.graph.toJSON();
+  const jsonString = JSON.stringify(jsonData, null, 2);
+  
+  // Validate if the graph is a valid DAG
+  const dagValidation = this.validateDAG(jsonData);
+  
+  // Remove any existing popup
+  const existingOverlay = document.getElementById("jsonOverlay");
+  if (existingOverlay) {
+    existingOverlay.remove();
+  }
+  
+  // Create fresh overlay
+  const jsonOverlay = document.createElement("div");
+  jsonOverlay.id = "jsonOverlay";
+  jsonOverlay.style.cssText = `
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    background: rgba(0, 0, 0, 0.5);
+    z-index: 1000;
+    display: block;
+  `;
+
+  // Create fresh popup
+  const jsonPopup = document.createElement("div");
+  jsonPopup.id = "jsonPopup";
+  
+  // Content depends on DAG validation
+  const content = dagValidation.isValid ? jsonString : dagValidation.message;
+  const textareaStyle = dagValidation.isValid ? 
+    "color: black; background: white;" : 
+    "color: red; background: #fff5f5; border-color: red;";
+  
+  jsonPopup.innerHTML = `
+    <h3 style="margin-top: 0;">Graph ${dagValidation.isValid ? 'JSON' : 'Validation'}</h3>
+    <textarea readonly style="
+      width: 100%;
+      height: 400px;
+      font-family: monospace;
+      font-size: 12px;
+      border: 1px solid #ddd;
+      border-radius: 4px;
+      padding: 10px;
+      resize: vertical;
+      box-sizing: border-box;
+      ${textareaStyle}
+    ">${content}</textarea>
+    <div style="margin-top: 15px; text-align: right;">
+      <button id="jsonCloseBtn" style="
+        padding: 8px 16px;
+        background: #007bff;
+        color: white;
+        border: none;
+        border-radius: 4px;
+        cursor: pointer;
+      ">Close</button>
+    </div>
+  `;
+  
+  jsonPopup.style.cssText = `
+    position: fixed;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    background: white;
+    border: 1px solid #ccc;
+    border-radius: 8px;
+    padding: 20px;
+    max-width: 600px;
+    max-height: 80vh;
+    overflow: auto;
+    z-index: 1001;
+    box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
+  `;
+
+  jsonOverlay.appendChild(jsonPopup);
+  document.body.appendChild(jsonOverlay);
+
+  // Simple close function
+  const closePopup = () => {
+    jsonOverlay.remove();
+  };
+
+  // Add event listeners after elements are in DOM
+  setTimeout(() => {
+    document.getElementById("jsonCloseBtn").addEventListener("click", closePopup);
+    jsonOverlay.addEventListener("click", (e) => {
+      if (e.target === jsonOverlay) closePopup();
+    });
+    
+    const escHandler = (e) => {
+      if (e.key === "Escape") {
+        closePopup();
+        document.removeEventListener("keydown", escHandler);
+      }
+    };
+    document.addEventListener("keydown", escHandler);
+  }, 0);
+}
+
+validateDAG(jsonData) {
+  const { nodes, connections } = jsonData;
+  
+  // Check if there are any nodes
+  if (!nodes || nodes.length === 0) {
+    return {
+      isValid: false,
+      message: "Graph Validation Error:\n\nNo nodes found in the graph. A valid DAG must contain at least one node."
+    };
+  }
+  
+  // Build adjacency list
+  const adjacencyList = new Map();
+  const nodeIds = new Set(nodes.map(node => node.id));
+  
+  // Initialize adjacency list
+  nodeIds.forEach(id => adjacencyList.set(id, []));
+  
+  // Validate connections and build adjacency list
+  for (const conn of connections) {
+    if (!nodeIds.has(conn.source)) {
+      return {
+        isValid: false,
+        message: `Graph Validation Error:\n\nConnection references non-existent source node with ID: ${conn.source}`
+      };
+    }
+    if (!nodeIds.has(conn.target)) {
+      return {
+        isValid: false,
+        message: `Graph Validation Error:\n\nConnection references non-existent target node with ID: ${conn.target}`
+      };
+    }
+    
+    // Check for self-loops
+    if (conn.source === conn.target) {
+      return {
+        isValid: false,
+        message: `Graph Validation Error:\n\nSelf-loop detected on node ${conn.source}. DAGs cannot contain self-loops.`
+      };
+    }
+    
+    adjacencyList.get(conn.source).push(conn.target);
+  }
+  
+  // Check for cycles using DFS
+  const visited = new Set();
+  const recursionStack = new Set();
+  
+  const hasCycleDFS = (nodeId) => {
+    visited.add(nodeId);
+    recursionStack.add(nodeId);
+    
+    for (const neighbor of adjacencyList.get(nodeId)) {
+      if (!visited.has(neighbor)) {
+        if (hasCycleDFS(neighbor)) {
+          return true;
+        }
+      } else if (recursionStack.has(neighbor)) {
+        return true; // Back edge found, cycle detected
+      }
+    }
+    
+    recursionStack.delete(nodeId);
+    return false;
+  };
+  
+  // Check each node for cycles
+  for (const nodeId of nodeIds) {
+    if (!visited.has(nodeId)) {
+      if (hasCycleDFS(nodeId)) {
+        return {
+          isValid: false,
+          message: "Graph Validation Error:\n\nCycle detected in the graph. A valid DAG (Directed Acyclic Graph) cannot contain cycles.\n\nPlease remove connections that create circular dependencies."
+        };
+      }
+    }
+  }
+  
+  // Additional validations can be added here
+  
+  return {
+    isValid: true,
+    message: null
+  };
+}
+
+}
+
+// Initialize
+let editor;
+document.addEventListener("DOMContentLoaded", () => {
+  editor = new NodeEditor();
+  editor.graph.render();
 });
-
-createTab("Flow 1");
-
